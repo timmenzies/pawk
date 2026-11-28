@@ -1,0 +1,18 @@
+alice  sales   120  2024
+bob    eng     300  2023
+carol  sales    80  2024
+
+dave   eng     450  2022
+error: disk full
+erin   ops      95  2024
+BEGIN-block
+middle line
+END-block
+alice  sales   120  2024
+  foo bar foo baz foo  
+Beth -3 7 -2 foo
+AAA then BBB then CCC
+CCC BBB AAA
+red ruby scarlet puce
+x  -1.5  2  abc123  9 z beta
+x  -1.5  2  abc123  9 z beta
