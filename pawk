@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""pawk: awk-style one-liners, in Python.
+usage: pawk 'CODE' [-Fsep] [-Bbegin] [-Eend] [file ...]"""
+import sys, re, ast, json, math, fileinput, signal, operator as op
+from collections import Counter
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # quiet when piped to head
+
+# ---- fields: strings that do math like awk --------------------------------
+def num(x):
+  for f in (int, float):
+    try: return f(x)
+    except (ValueError, TypeError): pass
+  return str(x)
+
+def n0(x):
+  "x as a number, or 0 (awk's rule for arithmetic)."
+  x = num(x) if isinstance(x, str) else x
+  return 0 if isinstance(x, str) else x
+
+class V(str):
+  "A field: prints like a string, does math like a number."
+  __hash__ = str.__hash__
+
+def _cmp(f):  # numbers if both look numeric, else strings (awk rule)
+  def g(i, o):
+    a, b = num(i), (num(o) if isinstance(o, str) else o)
+    if isinstance(a, str) or isinstance(b, str): a, b = str(a), str(b)
+    return f(a, b)
+  return g
+
+def _math(f, rev=False):  # always numbers; junk is 0 (awk rule)
+  return lambda i, o: f(n0(o), n0(i)) if rev else f(n0(i), n0(o))
+
+for k in "lt gt le ge eq ne".split():
+  setattr(V, f"__{k}__", _cmp(getattr(op, k)))
+for k in "add sub mul truediv floordiv mod pow".split():
+  setattr(V, f"__{k}__", _math(getattr(op, k)))
+  setattr(V, f"__r{k}__", _math(getattr(op, k), rev=True))
+for k in "neg pos".split():
+  setattr(V, f"__{k}__", lambda i, f=getattr(op, k): f(n0(i)))
+V.__abs__ = lambda i: i if isinstance(num(i), str) else abs(num(i))
+
+class Nf(int):
+  "NF: alone, it is awk's pattern (true if the line has fields). +NF is the count."
+
+class Fs(list):
+  "Fields: F[1] is awk's $1; missing fields are empty; slices are tuples."
+  def __getitem__(i, k):
+    if isinstance(k, slice): return tuple(list.__getitem__(i, k))
+    try: return list.__getitem__(i, k)
+    except IndexError: return V("")
+  def __setitem__(i, k, v):
+    "Like awk, setting a field rebuilds the line with OFS."
+    global L
+    i.extend([V("")] * (k + 1 - len(i))); list.__setitem__(i, k, V(v))
+    L = OFS.join(i[1:]); list.__setitem__(i, 0, V(L))
+
+# ---- regex literals: /re/ is true if the line matches ----------------------
+class Rx(str):
+  def __bool__(i):        return R(i)
+  def __rmatmul__(i, x):  return R(i, x)        # x ~ /re/
+  def __rxor__(i, x):     return not R(i, x)    # x !~ /re/
+
+# ---- globals your CODE can see --------------------------------------------
+s, n, c, a, d, seen, ons = 0, 0, Counter(), {}, [], set(), {}
+L, prev, NR, OFS, ORS, OFMT = "", None, 0, " ", "\n", "%.6g"
+def mean(xs): return sum(map(n0, xs)) / len(xs)
+def R(p, x=None): return bool(re.search(p, L if x is None else x))
+def gsub(p, r, on=True, n=0):
+  "If on, replace p with r in L. Return L (awk: [on]{gsub(/p/,r)}; 1)."
+  global L
+  if on: L = re.sub(p, r, L, count=n)
+  return L
+def sub(p, r, on=True): return gsub(p, r, on, 1)
+def new(x):
+  "True the first time x is seen (awk: !a[$0]++)."
+  return x not in seen and not seen.add(x)
+def rng(p, q):
+  "True from a line matching p to a line matching q (awk: /p/,/q/)."
+  k = (p, q); on = ons.get(k) or R(p); ons[k] = on and not (q and R(q))
+  return on
+
+# ---- awk syntax sugar: $3 /re/ ~ !~ ! && || ---------------------------------
+CTX = re.compile(r"(^|[(\[,=@^:])\s*$|\b(and|or|not|in|if|else)\s*$")
+def awkish(src):
+  out, i = "", 0
+  while i < len(src):
+    t, ch = src[i:], src[i]
+    if m := re.match(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*\'''', t):
+      q = m[0]                                       # leave strings alone ...
+      if re.search(r"\b[rR]?[fF][rR]?$", out):      # ... but not f-string {...}
+        q = re.sub(r"\{([^{}]*)\}", lambda g: "{" + awkish(g[1]) + "}", q)
+      out += q; i += len(m[0]); continue
+    if ch == "/" and CTX.search(out) and (m := re.match(r"/((?:\\.|[^/\\])+)/", t)):
+      out += f"Rx({m[1].replace(chr(92) + '/', '/')!r})"; i += len(m[0]); continue
+    if m := re.match(r"\$(\w+)|\$\(([^()]*)\)", t):
+      out += f"F[{m[1] or m[2]}]"; i += len(m[0]); continue
+    for awk, py in (("&&", " and "), ("||", " or "), ("!~", " ^ "),
+                    ("!=", "!="), ("!", " not "), ("~", " @ ")):
+      if t.startswith(awk): out += py; i += len(awk); break
+    else: out += ch; i += 1
+  return out
+
+# ---- printing --------------------------------------------------------------
+def show(x):  # print floats like awk: 9.0 as 9, others with OFMT
+  if not isinstance(x, float): return x
+  return int(x) if x.is_integer() else OFMT % x
+
+printed, inrange = False, False
+def emit(x):
+  global printed, inrange
+  if isinstance(x, tuple) and len(x) == 2 and isinstance(x[0], (bool, Rx)) \
+     and (isinstance(x[1], (bool, Rx)) or x[1] == 0):   # awk range: p,q
+    p, q = x
+    x = inrange = inrange or bool(p)
+    inrange = inrange and not q
+  if isinstance(x, (Rx, Nf)): x = bool(x)
+  printed = printed or (x is not None and x is not False)
+  if x is True: print(L, end=ORS)
+  elif isinstance(x, tuple): print(*map(show, x), sep=OFS, end=ORS)
+  elif isinstance(x, list): [print(show(y)) for y in x]
+  elif x is not None and x is not False: print(show(x), end=ORS)
+
+def compiled(src):
+  "Code -> (statements, final expression). The final expression gets printed."
+  tree = ast.parse(awkish(src or "None").strip())
+  last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+  return (compile(tree, "<pawk>", "exec"),
+          last and compile(ast.Expression(last.value), "<pawk>", "eval"))
+
+def act(prog):
+  stmts, expr = prog
+  exec(stmts, globals())
+  if expr: emit(eval(expr, globals()))
+
+# ---- command line ----------------------------------------------------------
+code, sep, begin, end, files = None, None, "", "", []
+for x in sys.argv[1:]:
+  if   x[:2] == "-F": sep = x[2:].encode().decode("unicode_escape")
+  elif x[:2] == "-B": begin = x[2:]
+  elif x[:2] == "-E": end = x[2:]
+  elif code is None:  code = x
+  else: files += [x]
+
+used = set(re.findall(r"\w+", awkish(code or "")))
+if begin: act(compiled(begin))
+if code is None and not end: sys.exit()       # BEGIN-only, like awk
+main = compiled(code)
+
+# ---- main loop -------------------------------------------------------------
+for line in fileinput.input(files):
+  NR += 1; FNR = fileinput.filelineno(); FILENAME = fileinput.filename()
+  L = line.rstrip("\r\n"); length = len(L)
+  F = Fs([V(L)] + [V(x) for x in (L.split(sep) if sep != "" else list(L))])
+  NF = Nf(len(F) - 1)
+  act(main)
+  prev = line.rstrip("\r\n")
+
+if end: act(compiled(end))
+elif printed: pass                       # code printed per line: no auto-END
+elif "c" in used: [print(k, show(n)) for k, n in c.most_common()]
+elif "d" in used: emit(d)
+elif "s" in used: emit(s)
